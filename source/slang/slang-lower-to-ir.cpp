@@ -5202,6 +5202,76 @@ struct ExprLoweringContext
     }
 };
 
+// True when `fromType` and `toType` have the same shape and differ only in the layout of
+// matrix elements (found directly or through nested arrays).
+static bool _doIRTypesDifferOnlyInMatrixLayout(IRType* fromType, IRType* toType)
+{
+    if (auto fromMatrixType = as<IRMatrixType>(fromType))
+    {
+        if (auto toMatrixType = as<IRMatrixType>(toType))
+        {
+            if (!isTypeEqual(fromMatrixType->getElementType(), toMatrixType->getElementType()))
+                return false;
+            auto fromRowCount = as<IRIntLit>(fromMatrixType->getRowCount());
+            auto toRowCount = as<IRIntLit>(toMatrixType->getRowCount());
+            auto fromColumnCount = as<IRIntLit>(fromMatrixType->getColumnCount());
+            auto toColumnCount = as<IRIntLit>(toMatrixType->getColumnCount());
+            return fromRowCount && toRowCount && fromColumnCount && toColumnCount &&
+                   fromRowCount->getValue() == toRowCount->getValue() &&
+                   fromColumnCount->getValue() == toColumnCount->getValue();
+        }
+        return false;
+    }
+    if (auto fromArrayType = as<IRArrayTypeBase>(fromType))
+    {
+        if (auto toArrayType = as<IRArrayTypeBase>(toType))
+        {
+            auto fromCount = as<IRIntLit>(fromArrayType->getElementCount());
+            auto toCount = as<IRIntLit>(toArrayType->getElementCount());
+            if (!fromCount || !toCount || fromCount->getValue() != toCount->getValue())
+                return false;
+            return _doIRTypesDifferOnlyInMatrixLayout(
+                fromArrayType->getElementType(),
+                toArrayType->getElementType());
+        }
+    }
+    return false;
+}
+
+// Lower a cast between array types that differ only in element-wise matrix layout to an
+// element-wise rebuild of the array: matrix layout is a storage attribute, so each element
+// converts with the same matrix layout cast the scalar case produces. Returns nullptr when
+// the value or the target type isn't a sized array of matching element count.
+static IRInst* _emitArrayMatrixLayoutCast(IRBuilder* builder, IRType* toType, IRInst* val)
+{
+    auto toArrayType = as<IRArrayTypeBase>(toType);
+    auto fromArrayType = as<IRArrayTypeBase>(val->getDataType());
+    if (!toArrayType || !fromArrayType)
+        return nullptr;
+    if (isTypeEqual(toArrayType, fromArrayType))
+        return nullptr;
+    auto fromCount = as<IRIntLit>(fromArrayType->getElementCount());
+    auto toCount = as<IRIntLit>(toArrayType->getElementCount());
+    if (!fromCount || !toCount || fromCount->getValue() != toCount->getValue())
+        return nullptr;
+    if (!_doIRTypesDifferOnlyInMatrixLayout(fromArrayType, toArrayType))
+        return nullptr;
+
+    List<IRInst*> elements;
+    elements.setCount((Index)(UInt)fromCount->getValue());
+    for (UInt i = 0; i < (UInt)fromCount->getValue(); ++i)
+    {
+        auto element = builder->emitElementExtract(val, i);
+        auto toElementType = toArrayType->getElementType();
+        // A nested array element converts element-wise in turn; `emitCast` alone would fall
+        // back to a BuiltinCast op that the emit passes don't lower for arrays.
+        auto convertedElement = _emitArrayMatrixLayoutCast(builder, toElementType, element);
+        elements[(Index)i] =
+            convertedElement ? convertedElement : builder->emitCast(toElementType, element);
+    }
+    return builder->emitMakeArray(toArrayType, (UInt)elements.getCount(), elements.getBuffer());
+}
+
 template<typename Derived>
 struct ExprLoweringVisitorBase : public ExprVisitor<Derived, LoweredValInfo>
 {
@@ -6693,6 +6763,8 @@ struct ExprLoweringVisitorBase : public ExprVisitor<Derived, LoweredValInfo>
     {
         auto irType = lowerType(context, expr->type);
         auto irVal = getSimpleVal(context, lowerRValueExpr(context, expr->base));
+        if (auto convertedVal = _emitArrayMatrixLayoutCast(context->irBuilder, irType, irVal))
+            return LoweredValInfo::simple(convertedVal);
         return LoweredValInfo::simple(context->irBuilder->emitCast(irType, irVal));
     }
 

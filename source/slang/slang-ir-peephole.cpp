@@ -1531,6 +1531,33 @@ struct PeepholeContext : InstPassBase
                                 }
                             }
                         }
+                        // array -> array: an element-wise conversion (e.g. a matrix layout
+                        // cast on matrix elements) reaches here with counts that only become
+                        // constant after specialization; rebuild the array element by element
+                        // so no aggregate BuiltinCast survives to emit.
+                        else if (auto toArr = as<IRArrayTypeBase>(toType))
+                        {
+                            auto fromCountLit = as<IRIntLit>(fromArr->getElementCount());
+                            auto toCountLit = as<IRIntLit>(toArr->getElementCount());
+                            if (fromCountLit && toCountLit &&
+                                fromCountLit->getValue() == toCountLit->getValue())
+                            {
+                                auto count = (UInt)fromCountLit->getValue();
+                                List<IRInst*> elems;
+                                elems.setCount((Index)count);
+                                for (UInt i = 0; i < count; ++i)
+                                {
+                                    elems[(Index)i] = builder.emitCast(
+                                        toArr->getElementType(),
+                                        builder.emitElementExtract(val, i));
+                                }
+                                auto newInst =
+                                    builder.emitMakeArray(toType, count, elems.getBuffer());
+                                inst->replaceUsesWith(newInst);
+                                maybeRemoveOldInst(inst);
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
