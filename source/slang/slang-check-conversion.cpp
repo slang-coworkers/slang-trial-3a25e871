@@ -1724,6 +1724,39 @@ bool SemanticsVisitor::isEnumToBuiltinScalarConversionEnabled(EnumDecl* enumDecl
     return translationUnit && translationUnit->sourceLanguage == SourceLanguage::HLSL;
 }
 
+// True when `fromType` and `toType` have the same shape and differ only in the layout of
+// matrix elements (found directly or through nested arrays). Matrix layout is a storage
+// attribute, so such a pair is convertible; the recursion keeps nested arrays convertible
+// element-by-element.
+static bool _doTypesDifferOnlyInMatrixLayout(Type* fromType, Type* toType)
+{
+    if (auto fromMatrixType = as<MatrixExpressionType>(fromType))
+    {
+        if (auto toMatrixType = as<MatrixExpressionType>(toType))
+        {
+            return fromMatrixType->getElementType()->equals(toMatrixType->getElementType()) &&
+                   fromMatrixType->getRowCount()->equals(toMatrixType->getRowCount()) &&
+                   fromMatrixType->getColumnCount()->equals(toMatrixType->getColumnCount());
+        }
+        return false;
+    }
+    if (auto fromArrayType = as<ArrayExpressionType>(fromType))
+    {
+        if (auto toArrayType = as<ArrayExpressionType>(toType))
+        {
+            if (fromArrayType->isUnsized() != toArrayType->isUnsized())
+                return false;
+            if (!fromArrayType->isUnsized() &&
+                !fromArrayType->getElementCount()->equals(toArrayType->getElementCount()))
+                return false;
+            return _doTypesDifferOnlyInMatrixLayout(
+                fromArrayType->getElementType(),
+                toArrayType->getElementType());
+        }
+    }
+    return false;
+}
+
 bool SemanticsVisitor::_coerce(
     CoercionSite site,
     Type* toType,
@@ -1916,6 +1949,33 @@ bool SemanticsVisitor::_coerce(
                         *outToExpr = fromExpr;
                     if (outCost)
                         *outCost = kConversionCost_SizedArrayToUnsizedArray;
+                    return true;
+                }
+
+                // A sized array whose elements differ only in matrix layout also binds to
+                // an unsized parameter: convert to the sized equivalent of the parameter's
+                // element type first, then bind it as in the equal-elements case above.
+                if (toArrayType->isUnsized() && !fromArrayType->isUnsized() &&
+                    _doTypesDifferOnlyInMatrixLayout(
+                        fromArrayType->getElementType(),
+                        toArrayType->getElementType()))
+                {
+                    if (outCost)
+                    {
+                        *outCost =
+                            kConversionCost_SizedArrayToUnsizedArray + kConversionCost_MatrixLayout;
+                    }
+                    if (outToExpr)
+                    {
+                        auto sizedType = getASTBuilder()->getArrayType(
+                            toArrayType->getElementType(),
+                            fromArrayType->getElementCount());
+                        auto castExpr = getASTBuilder()->create<BuiltinCastExpr>();
+                        castExpr->type = sizedType;
+                        castExpr->loc = fromExpr->loc;
+                        castExpr->base = fromExpr;
+                        *outToExpr = castExpr;
+                    }
                     return true;
                 }
             }
@@ -2320,6 +2380,32 @@ bool SemanticsVisitor::_coerce(
             if (fromMatrixType->getElementType()->equals(toMatrixType->getElementType()) &&
                 fromMatrixType->getRowCount()->equals(toMatrixType->getRowCount()) &&
                 fromMatrixType->getColumnCount()->equals(toMatrixType->getColumnCount()))
+            {
+                if (outCost)
+                {
+                    *outCost = kConversionCost_MatrixLayout;
+                }
+                if (outToExpr)
+                {
+                    auto castExpr = getASTBuilder()->create<BuiltinCastExpr>();
+                    castExpr->type = toType;
+                    castExpr->loc = fromExpr->loc;
+                    castExpr->base = fromExpr;
+                    *outToExpr = castExpr;
+                }
+                return true;
+            }
+        }
+    }
+
+    // An array of matrices is likewise convertible to an array whose element type differs
+    // only in matrix layout (e.g. `row_major float4x4 x[2]` to a default-layout
+    // `float4x4 y[2]`), at the same cost as the scalar matrix case above.
+    if (auto fromArrayType = as<ArrayExpressionType>(fromType))
+    {
+        if (auto toArrayType = as<ArrayExpressionType>(toType))
+        {
+            if (_doTypesDifferOnlyInMatrixLayout(fromArrayType, toArrayType))
             {
                 if (outCost)
                 {
